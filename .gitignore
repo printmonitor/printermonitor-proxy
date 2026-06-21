@@ -64,3 +64,11 @@ htmlcov/
 *.tmp
 *.temp
 .cache/
+
+# Never commit secrets or backend bundles
+.env
+.env.*
+!.env.example
+*.tar.gz
+__pycache__/
+*.pyc
