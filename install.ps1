@@ -1,21 +1,29 @@
 # PrinterMonitor Pro - Windows Installer
-# Run as Administrator
+# Run as Administrator:  .\install.ps1 -ApiKey YOUR_API_KEY
 
 param(
     [Parameter(Mandatory=$true)]
     [string]$ApiKey
 )
 
+$ErrorActionPreference = "Stop"   # abort on any download/step failure (no half-installs)
+
 Write-Host "============================================" -ForegroundColor Cyan
 Write-Host "PrinterMonitor Pro - Windows Installation" -ForegroundColor Cyan
 Write-Host "============================================" -ForegroundColor Cyan
 Write-Host ""
 
-# Check if running as Administrator
+# Must be Administrator
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
     Write-Host "ERROR: This script must be run as Administrator!" -ForegroundColor Red
     Write-Host "Right-click PowerShell and select 'Run as Administrator'" -ForegroundColor Yellow
+    exit 1
+}
+
+# Validate API key (tokens have no whitespace)
+if ($ApiKey -match '\s') {
+    Write-Host "ERROR: API key looks malformed (contains whitespace)." -ForegroundColor Red
     exit 1
 }
 
@@ -26,90 +34,84 @@ New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 
 # Check for Python
 Write-Host "[2/7] Checking for Python..." -ForegroundColor Green
-try {
-    $pythonVersion = python --version 2>&1
-    Write-Host "  Found: $pythonVersion" -ForegroundColor Gray
-} catch {
-    Write-Host "  Python not found. Installing Python..." -ForegroundColor Yellow
-    
-    # Download Python installer
+$havePython = $true
+try { $pythonVersion = (python --version) 2>&1; Write-Host "  Found: $pythonVersion" -ForegroundColor Gray }
+catch { $havePython = $false }
+if (-not $havePython) {
+    Write-Host "  Python not found. Installing Python 3.11..." -ForegroundColor Yellow
     $pythonUrl = "https://www.python.org/ftp/python/3.11.8/python-3.11.8-amd64.exe"
     $pythonInstaller = "$env:TEMP\python-installer.exe"
-    
-    Write-Host "  Downloading Python 3.11..." -ForegroundColor Yellow
     Invoke-WebRequest -Uri $pythonUrl -OutFile $pythonInstaller
-    
-    Write-Host "  Installing Python..." -ForegroundColor Yellow
     Start-Process -FilePath $pythonInstaller -Args "/quiet InstallAllUsers=1 PrependPath=1" -Wait
-    
-    # Refresh PATH
     $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
-    
     Remove-Item $pythonInstaller
-    Write-Host "  Python installed successfully!" -ForegroundColor Green
+    Write-Host "  Python installed." -ForegroundColor Green
 }
 
-# Download proxy files
+# Download proxy (correct repo; code is at archive root)
 Write-Host "[3/7] Downloading PrinterMonitor Pro proxy..." -ForegroundColor Green
 $repoUrl = "https://github.com/printmonitor/printermonitor-proxy/archive/refs/heads/main.zip"
 $zipFile = "$env:TEMP\printermonitor-proxy.zip"
-
+$extractDir = "$env:TEMP\printermonitor-extract"
 Invoke-WebRequest -Uri $repoUrl -OutFile $zipFile
-
-# Extract
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::ExtractToDirectory($zipFile, "$env:TEMP\printermonitor-extract")
-
-# Copy files
-Copy-Item -Path "$env:TEMP\printermonitor-extract\printermonitor-proxy-main\*" -Destination $installDir -Recurse -Force
-
-# Cleanup
+if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
+[System.IO.Compression.ZipFile]::ExtractToDirectory($zipFile, $extractDir)
+Copy-Item -Path "$extractDir\printermonitor-proxy-main\*" -Destination $installDir -Recurse -Force
 Remove-Item $zipFile
-Remove-Item "$env:TEMP\printermonitor-extract" -Recurse -Force
+Remove-Item $extractDir -Recurse -Force
 
-# Create virtual environment
+# Python environment
 Write-Host "[4/7] Setting up Python environment..." -ForegroundColor Green
 Set-Location $installDir
 python -m venv venv
-
-# Activate venv and install dependencies
-& "$installDir\venv\Scripts\Activate.ps1"
-python -m pip install --upgrade pip --quiet
-pip install -r requirements.txt --quiet
-
+& "$installDir\venv\Scripts\python.exe" -m pip install --upgrade pip --quiet
+& "$installDir\venv\Scripts\python.exe" -m pip install -r requirements.txt --quiet
 Write-Host "  Installed Python packages" -ForegroundColor Gray
 
-# Create .env file
+# Configuration (.env) - written ASCII (no BOM) so dotenv parses the first key
 Write-Host "[5/7] Configuring proxy..." -ForegroundColor Green
 $envContent = @"
 MONITOR_MODE=cloud
 CLOUD_API_URL=https://api.prntr.org
 CLOUD_API_KEY=$ApiKey
-SNMP_COMMUNITY=public
-MONITOR_INTERVAL=300
 CLOUD_ENABLE_BUFFER=true
+SNMP_COMMUNITY=public
+SNMP_TIMEOUT=2
+SNMP_PORT=161
+MONITOR_INTERVAL=300
+DISCOVERY_ENABLED=false
 "@
+$envPath = "$installDir\.env"
+Set-Content -Path $envPath -Value $envContent -Encoding ascii
 
-Set-Content -Path "$installDir\.env" -Value $envContent
-Write-Host "  Configuration saved" -ForegroundColor Gray
+# Lock down .env - remove inherited access, allow only SYSTEM + Administrators
+icacls $envPath /inheritance:r | Out-Null
+icacls $envPath /grant:r "SYSTEM:(R)" "Administrators:(R)" | Out-Null
+Write-Host "  Configuration saved and access-restricted" -ForegroundColor Gray
 
-# Create Windows Service using NSSM
+# Windows service via NSSM
 Write-Host "[6/7] Installing Windows Service..." -ForegroundColor Green
-
-# Download NSSM (Non-Sucking Service Manager)
+# NOTE: NSSM is fetched from nssm.cc unverified. For production, host a copy you trust
+#       or verify its SHA256 before use. Service runs as LocalSystem by default;
+#       consider a least-privilege service account.
 $nssmUrl = "https://nssm.cc/release/nssm-2.24.zip"
 $nssmZip = "$env:TEMP\nssm.zip"
+$nssmExtract = "$env:TEMP\nssm-extract"
 Invoke-WebRequest -Uri $nssmUrl -OutFile $nssmZip
-
-[System.IO.Compression.ZipFile]::ExtractToDirectory($nssmZip, "$env:TEMP\nssm-extract")
-Copy-Item "$env:TEMP\nssm-extract\nssm-2.24\win64\nssm.exe" "$installDir\nssm.exe"
-
+if (Test-Path $nssmExtract) { Remove-Item $nssmExtract -Recurse -Force }
+[System.IO.Compression.ZipFile]::ExtractToDirectory($nssmZip, $nssmExtract)
+Copy-Item "$nssmExtract\nssm-2.24\win64\nssm.exe" "$installDir\nssm.exe" -Force
 Remove-Item $nssmZip
-Remove-Item "$env:TEMP\nssm-extract" -Recurse -Force
+Remove-Item $nssmExtract -Recurse -Force
 
-# Install service
+New-Item -ItemType Directory -Force -Path "$installDir\logs" | Out-Null
 $pythonExe = "$installDir\venv\Scripts\python.exe"
 $scriptPath = "$installDir\src\main.py"
+
+# Reinstall cleanly if a previous service exists
+& "$installDir\nssm.exe" stop PrinterMonitorProxy 2>$null | Out-Null
+& "$installDir\nssm.exe" remove PrinterMonitorProxy confirm 2>$null | Out-Null
 
 & "$installDir\nssm.exe" install PrinterMonitorProxy $pythonExe $scriptPath loop
 & "$installDir\nssm.exe" set PrinterMonitorProxy AppDirectory $installDir
@@ -118,20 +120,13 @@ $scriptPath = "$installDir\src\main.py"
 & "$installDir\nssm.exe" set PrinterMonitorProxy Start SERVICE_AUTO_START
 & "$installDir\nssm.exe" set PrinterMonitorProxy AppStdout "$installDir\logs\output.log"
 & "$installDir\nssm.exe" set PrinterMonitorProxy AppStderr "$installDir\logs\error.log"
-
-# Create logs directory
-New-Item -ItemType Directory -Force -Path "$installDir\logs" | Out-Null
-
 Write-Host "  Service installed" -ForegroundColor Gray
 
-# Start service
+# Start
 Write-Host "[7/7] Starting service..." -ForegroundColor Green
 Start-Service PrinterMonitorProxy
-
-# Wait a moment
 Start-Sleep -Seconds 2
 
-# Check service status
 $service = Get-Service PrinterMonitorProxy
 if ($service.Status -eq "Running") {
     Write-Host ""
@@ -143,11 +138,11 @@ if ($service.Status -eq "Running") {
     Write-Host "Installation Directory: $installDir" -ForegroundColor Gray
     Write-Host ""
     Write-Host "Useful Commands:" -ForegroundColor Cyan
-    Write-Host "  Start Service:    Start-Service PrinterMonitorProxy" -ForegroundColor Gray
-    Write-Host "  Stop Service:     Stop-Service PrinterMonitorProxy" -ForegroundColor Gray
-    Write-Host "  Restart Service:  Restart-Service PrinterMonitorProxy" -ForegroundColor Gray
-    Write-Host "  Check Status:     Get-Service PrinterMonitorProxy" -ForegroundColor Gray
-    Write-Host "  View Logs:        Get-Content 'C:\Program Files\PrinterMonitor\logs\output.log' -Tail 50" -ForegroundColor Gray
+    Write-Host "  Start:    Start-Service PrinterMonitorProxy" -ForegroundColor Gray
+    Write-Host "  Stop:     Stop-Service PrinterMonitorProxy" -ForegroundColor Gray
+    Write-Host "  Restart:  Restart-Service PrinterMonitorProxy" -ForegroundColor Gray
+    Write-Host "  Status:   Get-Service PrinterMonitorProxy" -ForegroundColor Gray
+    Write-Host "  Logs:     Get-Content '$installDir\logs\output.log' -Tail 50" -ForegroundColor Gray
     Write-Host ""
     Write-Host "Your printers will appear in the dashboard within 5-10 minutes!" -ForegroundColor Yellow
     Write-Host ""
@@ -155,5 +150,5 @@ if ($service.Status -eq "Running") {
     Write-Host ""
     Write-Host "WARNING: Service installed but not running!" -ForegroundColor Yellow
     Write-Host "Check logs at: $installDir\logs\error.log" -ForegroundColor Gray
-    Write-Host ""
+    exit 1
 }
