@@ -1,78 +1,80 @@
 #!/bin/bash
 # PrinterMonitor Pro - Proxy Device Installer
 # Usage: curl -fsSL https://install.prntr.org | sudo bash -s YOUR_API_KEY
+#
+# Optional: pin a ref (tag/branch/commit):
+#   PRNTR_REF=v1.0.0 curl -fsSL https://install.prntr.org | sudo bash -s YOUR_API_KEY
 
-set -e
+set -euo pipefail
+
+REPO="https://github.com/printmonitor/printermonitor-proxy.git"
+REF="${PRNTR_REF:-main}"
+INSTALL_DIR="/opt/printermonitor"
+SVC_USER="printermon"
+API_KEY="${1:-}"
 
 echo "=================================="
 echo "PrinterMonitor Pro - Proxy Installer"
 echo "=================================="
 echo ""
 
-# Check if running as root
-if [ "$EUID" -ne 0 ]; then 
+# Must be root
+if [ "$(id -u)" -ne 0 ]; then
   echo "❌ Please run with sudo:"
-  echo "   curl -fsSL https://raw.githubusercontent.com/madwonko/printermonitor-pro/main/proxy/install.sh | sudo bash -s YOUR_API_KEY"
+  echo "   curl -fsSL https://install.prntr.org | sudo bash -s YOUR_API_KEY"
   exit 1
 fi
-
-# Get API key from argument or prompt
-API_KEY="$1"
 
 # Detect OS
 if [ -f /etc/os-release ]; then
     . /etc/os-release
-    OS=$ID
+    OS="${ID:-unknown}"
 else
-    echo "❌ Cannot detect OS"
-    exit 1
+    echo "❌ Cannot detect OS"; exit 1
 fi
-
 echo "✓ Detected OS: $OS"
 echo ""
 
-# Install dependencies
+# Dependencies
 echo "📦 Installing dependencies..."
-if [ "$OS" = "ubuntu" ] || [ "$OS" = "debian" ]; then
+case "$OS" in
+  ubuntu|debian)
     apt-get update -qq
-    apt-get install -y python3 python3-pip python3-venv git curl >/dev/null 2>&1
-elif [ "$OS" = "centos" ] || [ "$OS" = "rhel" ] || [ "$OS" = "fedora" ]; then
-    yum install -y python3 python3-pip git curl >/dev/null 2>&1
-else
-    echo "⚠️  Unsupported OS. Trying to continue anyway..."
-fi
-
+    apt-get install -y python3 python3-pip python3-venv git curl >/dev/null 2>&1 ;;
+  centos|rhel|fedora)
+    yum install -y python3 python3-pip git curl >/dev/null 2>&1 ;;
+  *)
+    echo "⚠️  Unsupported OS ($OS). Trying to continue anyway..." ;;
+esac
 echo "✓ Dependencies installed"
 echo ""
 
-# Create installation directory
-INSTALL_DIR="/opt/printermonitor"
-echo "📂 Installing to $INSTALL_DIR..."
+# Unprivileged service user
+if ! id -u "$SVC_USER" >/dev/null 2>&1; then
+    useradd --system --no-create-home --shell /usr/sbin/nologin "$SVC_USER"
+    echo "✓ Created service user: $SVC_USER"
+fi
 
-# Check if already installed
+# Install (proxy code lives at repo root)
+echo "📂 Installing to $INSTALL_DIR..."
 if [ -d "$INSTALL_DIR" ]; then
     echo "⚠️  Existing installation found. Backing up..."
     mv "$INSTALL_DIR" "$INSTALL_DIR.backup.$(date +%s)"
 fi
-
-# Clone repository
-git clone -q https://github.com/madwonko/printermonitor-pro.git "$INSTALL_DIR"
-cd "$INSTALL_DIR/proxy"
-
-echo "✓ Code downloaded"
+git clone -q --branch "$REF" --depth 1 "$REPO" "$INSTALL_DIR"
+cd "$INSTALL_DIR"
+echo "✓ Code downloaded ($REF)"
 echo ""
 
-# Create virtual environment
+# Python environment
 echo "🐍 Setting up Python environment..."
 python3 -m venv venv
-source venv/bin/activate
-pip install --upgrade pip >/dev/null 2>&1
-pip install -r requirements.txt >/dev/null 2>&1
-
+./venv/bin/pip install --upgrade pip >/dev/null 2>&1
+./venv/bin/pip install -r requirements.txt >/dev/null 2>&1
 echo "✓ Python environment ready"
 echo ""
 
-# Get API key if not provided as argument
+# API key (arg, or prompt when run interactively)
 if [ -z "$API_KEY" ]; then
     echo "🔑 Configuration"
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -81,23 +83,26 @@ if [ -z "$API_KEY" ]; then
     echo "2. Click 'Add Device'"
     echo "3. Copy the API key shown"
     echo ""
-    read -p "Paste your API key here: " API_KEY
+    read -r -p "Paste your API key here: " API_KEY || true
 fi
-
 if [ -z "$API_KEY" ]; then
-    echo "❌ No API key provided. Installation cancelled."
+    echo "❌ No API key provided."
+    echo "   Re-run: curl -fsSL https://install.prntr.org | sudo bash -s YOUR_API_KEY"
     exit 1
 fi
-
+if printf '%s' "$API_KEY" | grep -q '[[:space:]]'; then
+    echo "❌ API key looks malformed (contains whitespace)."; exit 1
+fi
 echo "✓ API key configured"
 echo ""
 
-# Ask for SNMP community string
-read -p "SNMP community string (default: public): " SNMP_COMMUNITY
-SNMP_COMMUNITY=${SNMP_COMMUNITY:-public}
+# SNMP community
+read -r -p "SNMP community string (default: public): " SNMP_COMMUNITY || true
+SNMP_COMMUNITY="${SNMP_COMMUNITY:-public}"
 
-# Create .env file
-cat > .env << ENVEOF
+# Write .env as a 0600 secret (umask before create, then chmod to be sure)
+umask 077
+cat > .env <<ENVEOF
 # PrinterMonitor Pro - Proxy Configuration
 MONITOR_MODE=cloud
 CLOUD_API_URL=https://api.prntr.org
@@ -113,14 +118,17 @@ SNMP_PORT=161
 MONITOR_INTERVAL=300
 DISCOVERY_ENABLED=false
 ENVEOF
-
-echo "✓ Configuration saved"
+chmod 600 .env
+echo "✓ Configuration saved (.env locked to 0600)"
 echo ""
 
-# Create systemd service
-echo "⚙️  Setting up system service..."
+# Hand ownership to the unprivileged user
+chown -R "$SVC_USER":"$SVC_USER" "$INSTALL_DIR"
+chmod 750 "$INSTALL_DIR"
 
-cat > /etc/systemd/system/printermonitor-proxy.service << SERVICEEOF
+# systemd service — runs as $SVC_USER, not root
+echo "⚙️  Setting up system service..."
+cat > /etc/systemd/system/printermonitor-proxy.service <<SERVICEEOF
 [Unit]
 Description=PrinterMonitor Pro Proxy Device
 After=network-online.target
@@ -128,50 +136,40 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=$INSTALL_DIR/proxy
-Environment="PATH=$INSTALL_DIR/proxy/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-ExecStart=$INSTALL_DIR/proxy/venv/bin/python src/main.py loop
+User=$SVC_USER
+Group=$SVC_USER
+WorkingDirectory=$INSTALL_DIR
+Environment="PATH=$INSTALL_DIR/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart=$INSTALL_DIR/venv/bin/python src/main.py loop
 Restart=always
 RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
 SERVICEEOF
 
-# Reload systemd and start service
 systemctl daemon-reload
 systemctl enable printermonitor-proxy >/dev/null 2>&1
 systemctl start printermonitor-proxy
-
 echo "✓ Service installed and started"
 echo ""
 
-# Wait a moment for service to start
 sleep 2
-
-# Check service status
 if systemctl is-active --quiet printermonitor-proxy; then
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo "✅ Installation Complete!"
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo ""
-    echo "🎉 PrinterMonitor Pro Proxy is now running!"
+    echo "🎉 PrinterMonitor Pro Proxy is now running (as user '$SVC_USER')."
     echo ""
-    echo "📊 View status:"
-    echo "   sudo systemctl status printermonitor-proxy"
+    echo "📊 Status:  sudo systemctl status printermonitor-proxy"
+    echo "📋 Logs:    sudo journalctl -u printermonitor-proxy -f"
+    echo "🔄 Restart: sudo systemctl restart printermonitor-proxy"
+    echo "🛑 Stop:    sudo systemctl stop printermonitor-proxy"
     echo ""
-    echo "📋 View logs:"
-    echo "   sudo journalctl -u printermonitor-proxy -f"
-    echo ""
-    echo "🔄 Restart service:"
-    echo "   sudo systemctl restart printermonitor-proxy"
-    echo ""
-    echo "🛑 Stop service:"
-    echo "   sudo systemctl stop printermonitor-proxy"
-    echo ""
-    echo "📍 Installation location: $INSTALL_DIR/proxy"
-    echo ""
+    echo "📍 Installed at: $INSTALL_DIR"
     echo "Go to https://app.prntr.org/dashboard to see your printers!"
     echo ""
 else
